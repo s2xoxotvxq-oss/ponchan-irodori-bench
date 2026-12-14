@@ -11,8 +11,8 @@ android {
         applicationId = "com.ponchan.bench"
         minSdk = 29
         targetSdk = 35
-        versionCode = 1
-        versionName = "1.0"
+        versionCode = 2
+        versionName = "1.1-qnn"
         ndk {
             // POCO F7 is arm64. One ABI keeps the APK small.
             abiFilters += "arm64-v8a"
@@ -22,6 +22,13 @@ android {
     buildTypes {
         debug {
             isMinifyEnabled = false
+        }
+    }
+    packaging {
+        jniLibs {
+            // QNN HTP needs its DSP skel libraries extracted to disk so
+            // ADSP_LIBRARY_PATH can point at them.
+            useLegacyPackaging = true
         }
     }
     compileOptions {
@@ -34,9 +41,9 @@ android {
 }
 
 dependencies {
-    // Pinned. The standard Android AAR bundles CPU + XNNPACK + NNAPI EPs.
-    // QNN is a separate artifact (onnxruntime-android-qnn) and cannot be
-    // combined with this one in a single APK; NNAPI on Snapdragon devices
-    // is the route that may reach the vendor NPU driver.
-    implementation("com.microsoft.onnxruntime:onnxruntime-android:1.23.2")
+    // QNN variant: same ORT version as v1 (1.23.2) but the QNN artifact,
+    // which bundles the QNN EP plus the default CPU EP. It cannot coexist
+    // with the standard onnxruntime-android artifact in one APK.
+    // Its POM pulls com.qualcomm.qti:qnn-runtime (2.37.1 for this version).
+    implementation("com.microsoft.onnxruntime:onnxruntime-android-qnn:1.23.2")
 }
