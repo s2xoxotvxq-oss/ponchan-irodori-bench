@@ -46,6 +46,16 @@ import kotlin.random.Random
 * speaker_encoder is skipped: in real use the voice condition is computed
 * once and cached, and it measured ~40 ms on the VM CPU.
 * Each execution provider gets 1 warmup run + 2 measured runs.
+*
+* QNN variant (v1.1): modes are QNN HTP (NPU), QNN GPU and plain CPU.
+* v1 baseline on POCO F7: CPU RTF 1.629, XNNPACK RTF 1.491, NNAPI failed;
+* dacvae_decode alone took ~9-10 s of the ~10.4-11.4 s total.
+* QNN sessions disable CPU EP fallback so unsupported nodes fail loudly
+* per graph instead of silently running on CPU; a failed graph is then
+* re-run on CPU and recorded as a CPU substitute, keeping totals honest.
+* Symbolic dims are fixed to the benchmark shapes (QNN EP does not
+* support dynamic shapes). HTP sessions use the EP context binary cache
+* so graph compile time lands in the warmup load time, not steady state.
 */
 class MainActivity: Activity() {
 
@@ -118,10 +128,10 @@ ViewGroup.LayoutParams.MATCH_PARENT, 160
 ).apply { bottomMargin = 24}
 }
 
-root.addView(label("ポンちゃん速度測定", 26f))
+root.addView(label("ポンちゃん速度測定 QNN版", 26f))
 root.addView(
 label(
-"Irodori-TTSの音声合成がこのスマホで何秒かかるか測ります。" +
+"Irodori-TTSの音声合成をQualcomm QNN（NPU/GPU）で測ります。" +
 "7秒の声を作る想定の測定です。", 16f
 )
 )
@@ -300,7 +310,7 @@ return digest.digest().joinToString("") { "%02x".format(it)}
 // ---------- benchmark ----------
 
 private enum class Ep(val label: String) {
-CPU("CPU"), XNNPACK("XNNPACK"), NNAPI("NNAPI")
+QNN_HTP("QNN-HTP（NPU）"), QNN_GPU("QNN-GPU"), CPU("CPU")
 }
 
 private fun startBenchmark() {
@@ -310,13 +320,26 @@ resultText.text = ""
 refreshState()
 executor.execute {
 val report = StringBuilder()
-report.appendLine("『ポンちゃん速度測定 結果』")
+report.appendLine("『ポンちゃん速度測定 結果 QNN版』")
 report.appendLine("端末: ${Build.MANUFACTURER} ${Build.MODEL} (${Build.DEVICE})")
 report.appendLine("Android: ${Build.VERSION.RELEASE} (API ${Build.VERSION.SDK_INT})")
 report.appendLine("CPUコア数: ${Runtime.getRuntime().availableProcessors()}")
 report.appendLine("想定: 7.0秒の音声（text40 / caption48 / 話者63 / latent175 / dit 4ステップ）")
 report.appendLine("各方式: 予行1回 + 測定2回（グラフごとに速い方を採用）")
+report.appendLine("v1基準: CPU RTF 1.629 / XNNPACK RTF 1.491 / NNAPI 失敗")
 try {
+// QNN HTP loads DSP skel libraries via FastRPC; point it at the
+// extracted native libs (legacy packaging) plus vendor locations.
+try {
+val nativeDir = applicationInfo.nativeLibraryDir
+android.system.Os.setenv(
+"ADSP_LIBRARY_PATH",
+"$nativeDir;/vendor/lib/rfsa/adsp;/system/lib/rfsa/adsp",
+true
+)
+} catch (t: Throwable) {
+report.appendLine("ADSP_LIBRARY_PATH設定に失敗: ${t.message}")
+}
 val env = OrtEnvironment.getEnvironment()
 for ((index, ep) in Ep.values().withIndex()) {
 if (index > 0) {
@@ -324,16 +347,18 @@ setStatus("端末を少し休ませています…")
 Thread.sleep(3000)
 }
 report.appendLine()
-report.appendLine("")
+report.appendLine("【${ep.label}】")
 try {
 val runs = mutableListOf<Map<String, Long>>()
 var loadMs: Map<String, Long> = emptyMap()
+val failures = linkedSetOf<String>()
 for (runIdx in 0..2) {
 val label = if (runIdx == 0) "予行" else "測定$runIdx"
-setStatus("${ep.label} で${label}中です。数分かかることがあります。")
-val (timings, loads) = runPipeline(env, ep) { stage ->
+setStatus("${ep.label} で${label}中です。初回はコンパイルで数分かかることがあります。")
+val (timings, loads, fails) = runPipeline(env, ep) { stage ->
 setStatus("${ep.label} ${label}: $stage")
 }
+failures.addAll(fails)
 if (runIdx == 0) loadMs = loads else runs.add(timings)
 }
 val best = runs[0].keys.associateWith { k ->
@@ -349,9 +374,14 @@ report.appendLine(
 String.format(Locale.US, "RTF: %.3f", total / 7000.0)
 )
 report.appendLine(
-"モデル読み込み(合計に含めず): " +
+"モデル読み込み・コンパイル(予行時、合計に含めず): " +
 loadMs.entries.joinToString(", ") { "${it.key} ${it.value}ms"}
 )
+if (failures.isEmpty()) {
+report.appendLine("失敗・CPU代替: なし")
+} else {
+failures.forEach { report.appendLine("失敗・CPU代替: $it") }
+}
 } catch (t: Throwable) {
 report.appendLine("失敗: ${t.javaClass.simpleName}: ${t.message}")
 }
@@ -373,21 +403,70 @@ refreshState()
 }
 }
 
-private fun sessionOptions(ep: Ep): OrtSession.SessionOptions {
+private val qnnCtxDir: File
+get() = File(filesDir, "qnn_ctx").apply { mkdirs() }
+
+/**
+* EP context cache file for one graph + fixed shapes in HTP mode.
+* text_encoder runs at two lengths (40 and 48), so shapes are in the key.
+*/
+private fun ctxFile(fileName: String, dimOverrides: Map<String, Long>): File {
+val key = dimOverrides.entries.sortedBy { it.key }
+.joinToString("_") { "${it.key}${it.value}" }
+return File(
+qnnCtxDir,
+fileName.removeSuffix(".onnx") + "_" + key + "_htp_ctx.onnx"
+)
+}
+
+private fun sessionOptions(
+ep: Ep,
+fileName: String,
+dimOverrides: Map<String, Long>
+): OrtSession.SessionOptions {
 val threads = max(4, Runtime.getRuntime().availableProcessors() / 2)
 return OrtSession.SessionOptions().apply {
 setIntraOpNumThreads(threads)
 setInterOpNumThreads(1)
 setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT)
+// QNN EP does not support dynamic shapes; fix symbolic dims.
+for ((name, value) in dimOverrides) setSymbolicDimensionValue(name, value)
 when (ep) {
 Ep.CPU -> Unit
-Ep.XNNPACK -> addXnnpack(mapOf("intra_op_num_threads" to threads.toString()))
-Ep.NNAPI -> addNnapi()
+Ep.QNN_HTP, Ep.QNN_GPU -> {
+// Fail loudly instead of silently falling back to CPU EP;
+// the caller re-runs that graph on CPU and records it.
+addConfigEntry("session.disable_cpu_ep_fallback", "1")
+val opts = mutableMapOf(
+"backend_type" to if (ep == Ep.QNN_HTP) "htp" else "gpu"
+)
+if (ep == Ep.QNN_HTP) {
+opts["htp_performance_mode"] = "sustained_high_performance"
+// fp32 graphs (dacvae_decode etc.) run at fp16 on HTP.
+opts["enable_htp_fp16_precision"] = "1"
+// Keep graph I/O quantization inside QNN; with CPU fallback
+// disabled, offloading it to CPU EP would fail the session.
+opts["offload_graph_io_quantization"] = "0"
+if (!ctxFile(fileName, dimOverrides).exists()) {
+// First HTP session for this graph dumps a context binary
+// (embedded) that later sessions load directly.
+addConfigEntry("ep.context_enable", "1")
+addConfigEntry("ep.context_embed_mode", "1")
+addConfigEntry("ep.context_file_path", ctxFile(fileName, dimOverrides).absolutePath)
+}
+}
+addQnn(opts)
+}
 }
 }
 }
 
-/** Runs one graph, returns outputs and records load/run time. */
+/**
+* Runs one graph in the requested mode. If a QNN graph fails (session
+* creation with CPU fallback disabled, or run), records the failure and
+* re-runs the same graph on CPU so the pipeline can continue; the stage
+* time then honestly includes the CPU substitute.
+*/
 private fun runGraph(
 env: OrtEnvironment,
 ep: Ep,
@@ -396,12 +475,46 @@ inputs: Map<String, Any>,
 stageLabel: String,
 timings: MutableMap<String, Long>,
 loads: MutableMap<String, Long>,
+failures: MutableSet<String>,
+dimOverrides: Map<String, Long>,
+onStage: (String) -> Unit
+): Map<String, TensorData> {
+if (ep == Ep.CPU) {
+return runGraphOnce(env, ep, fileName, inputs, stageLabel, timings, loads, dimOverrides, onStage)
+}
+return try {
+runGraphOnce(env, ep, fileName, inputs, stageLabel, timings, loads, dimOverrides, onStage)
+} catch (t: Throwable) {
+failures.add(
+"$stageLabel は${ep.label}で失敗しCPU代替: " +
+"${t.javaClass.simpleName}: ${t.message?.take(300)}"
+)
+// A failed HTP compile may leave a broken context cache behind.
+if (ep == Ep.QNN_HTP) ctxFile(fileName, dimOverrides).delete()
+runGraphOnce(env, Ep.CPU, fileName, inputs, stageLabel, timings, loads, dimOverrides, onStage)
+}
+}
+
+private fun runGraphOnce(
+env: OrtEnvironment,
+ep: Ep,
+fileName: String,
+inputs: Map<String, Any>,
+stageLabel: String,
+timings: MutableMap<String, Long>,
+loads: MutableMap<String, Long>,
+dimOverrides: Map<String, Long>,
 onStage: (String) -> Unit
 ): Map<String, TensorData> {
 onStage(stageLabel)
-val options = sessionOptions(ep)
+val options = sessionOptions(ep, fileName, dimOverrides)
+val modelPath = if (ep == Ep.QNN_HTP && ctxFile(fileName, dimOverrides).exists()) {
+ctxFile(fileName, dimOverrides).absolutePath
+} else {
+File(modelDir, fileName).absolutePath
+}
 val loadStart = System.nanoTime()
-val session = env.createSession(File(modelDir, fileName).absolutePath, options)
+val session = env.createSession(modelPath, options)
 loads[fileName] = (System.nanoTime() - loadStart) / 1_000_000
 try {
 val tensors = mutableMapOf<String, OnnxTensor>()
@@ -452,19 +565,32 @@ val count = shape.fold(1L) { a, b -> a * b}.toInt()
 return TensorData(shape, FloatArray(count) { 1f})
 }
 
-/** One full per-sentence pipeline. Returns (stage timings, load timings). */
+/**
+* One full per-sentence pipeline.
+* Returns (stage timings, load timings, per-graph failure notes).
+*/
 private fun runPipeline(
 env: OrtEnvironment,
 ep: Ep,
 onStage: (String) -> Unit
-): Pair<Map<String, Long>, Map<String, Long>> {
+): Triple<Map<String, Long>, Map<String, Long>, Set<String>> {
 val timings = linkedMapOf<String, Long>()
 val loads = linkedMapOf<String, Long>()
+val failures = linkedSetOf<String>()
 val rng = Random(42)
 val textLen = 40L
 val captionLen = 48L
 val spkLen = 63L
 val latentSteps = 175L
+// Symbolic dim names in the graphs, fixed for QNN EP.
+fun dims(textLenOverride: Long = textLen) = mapOf(
+"batch" to 1L,
+"text_len" to textLenOverride,
+"caption_len" to captionLen,
+"spk_len" to spkLen,
+"seq" to latentSteps,
+"time" to latentSteps
+)
 
 fun ids(len: Long): Pair<LongArray, LongArray> =
 longArrayOf(1, len) to LongArray(len.toInt()) { rng.nextLong(0, 102400)}
@@ -472,13 +598,13 @@ longArrayOf(1, len) to LongArray(len.toInt()) { rng.nextLong(0, 102400)}
 val textOut = runGraph(
 env, ep, "text_encoder_int8.onnx",
 mapOf("input_ids" to ids(textLen), "mask" to ones(longArrayOf(1, textLen))),
-"text_encoder(本文)", timings, loads, onStage
+"text_encoder(本文)", timings, loads, failures, dims(), onStage
 )
 val textState = textOut.getValue("text_state")
 val captionOut = runGraph(
 env, ep, "text_encoder_int8.onnx",
 mapOf("input_ids" to ids(captionLen), "mask" to ones(longArrayOf(1, captionLen))),
-"text_encoder(声の指定)", timings, loads, onStage
+"text_encoder(声の指定)", timings, loads, failures, dims(captionLen), onStage
 )
 val captionState = captionOut.getValue("caption_state")
 // Cached voice condition in real use; dummy with the real shape.
@@ -495,7 +621,7 @@ mapOf(
 "caption_mask" to ones(longArrayOf(1, captionLen)),
 "has_caption" to ones(longArrayOf(1))
 ),
-"duration", timings, loads, onStage
+"duration", timings, loads, failures, dims(), onStage
 )
 val kv = runGraph(
 env, ep, "context_kv.onnx",
@@ -504,7 +630,7 @@ mapOf(
 "speaker_state" to speakerState,
 "caption_state" to captionState
 ),
-"context_kv", timings, loads, onStage
+"context_kv", timings, loads, failures, dims(), onStage
 )
 
 // MeanFlow sampling: dit_step x4, x updated like the real pipeline.
@@ -528,7 +654,7 @@ longArrayOf(1), floatArrayOf(schedule[step] - schedule[step + 1])
 )
 val out = runGraph(
 env, ep, "dit_step_int8.onnx", inputs,
-"dit_step ${step + 1}/4", stepTimings, loads, onStage
+"dit_step ${step + 1}/4", stepTimings, loads, failures, dims(), onStage
 )
 ditTotal += stepTimings.values.first()
 val v = out.getValue("v_pred")
@@ -541,9 +667,9 @@ timings["dit_step x4"] = ditTotal
 runGraph(
 env, ep, "dacvae_decode.onnx",
 mapOf("latent" to x),
-"dacvae_decode", timings, loads, onStage
+"dacvae_decode", timings, loads, failures, dims(), onStage
 )
-return timings to loads
+return Triple(timings, loads, failures)
 }
 
 private fun copyResult() {
